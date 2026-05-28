@@ -201,7 +201,7 @@
 
 #define EEPROM_SETTING_ADDRESS 0
 #define EEPROM_SETTING_CHECKVALUE 0x3D3D3D3D
-#define EMITTER_VERSION 22
+#define EMITTER_VERSION 23
 
 /*
 Version History
@@ -243,6 +243,7 @@ struct EEPROMSettings
   uint8_t opt_sensor_detection_threshold_low; // was opt_sensor_ignore_all_duplicates;
   uint8_t ir_average_timing_mode;             // was opt_sensor_filter_mode;
   uint16_t target_frametime;
+  uint16_t opt_sync_open_offset_us;           // v23: dip_start -> OPEN_LEFT target time (µs), default 11600
 };
 
 #endif /* _SETTINGS_H_ */

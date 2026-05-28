@@ -149,6 +149,10 @@ void setup()
             {
                 ir_drive_mode = eeprom_settings.ir_drive_mode;
             }
+            if (eeprom_settings.version >= 23)
+            {
+                opt_sync_open_offset_us = eeprom_settings.opt_sync_open_offset_us;
+            }
         }
 
         Serial.println("eeprom read_settings");
@@ -484,6 +488,10 @@ void loop()
                                 ir_drive_mode = temp;
                             }
                         }
+                        else if (p == 18)
+                        {
+                            opt_sync_open_offset_us = (uint16_t)temp;
+                        }
                         opt_sensor_settings_changed();
                     }
                     else if (command == 7 && p == 1 && temp >= 0 && temp < 3) // update glasses mode
@@ -524,7 +532,8 @@ void loop()
                             ir_flip_eyes,
                             opt_sensor_detection_threshold_low,
                             ir_average_timing_mode,
-                            target_frametime};
+                            target_frametime,
+                            opt_sync_open_offset_us};
                         EEPROM.put(EEPROM_SETTING_ADDRESS, eeprom_settings);
                         Serial.println("OK");
                         break;
@@ -589,7 +598,9 @@ void loop()
                 Serial.print(",");
                 Serial.print(target_frametime);
                 Serial.print(",");
-                Serial.println(ir_drive_mode);
+                Serial.print(ir_drive_mode);
+                Serial.print(",");
+                Serial.println(opt_sync_open_offset_us);
                 Serial.println("OK");
             }
             input = String();
