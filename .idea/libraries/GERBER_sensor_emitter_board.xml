@@ -1,0 +1,9 @@
+<component name="libraryTable">
+  <library name="GERBER-sensor_emitter_board">
+    <CLASSES>
+      <root url="jar://$PROJECT_DIR$/3DIREmitterHardware/v2.2b/sensor_emitter_board/jlcpcb/production_files/GERBER-sensor_emitter_board.zip!/" />
+    </CLASSES>
+    <JAVADOC />
+    <SOURCES />
+  </library>
+</component>

@@ -1,0 +1,9 @@
+<component name="libraryTable">
+  <library name="GERBER-microcontroller_board">
+    <CLASSES>
+      <root url="jar://$PROJECT_DIR$/3DIREmitterHardware/v2.2b/microcontroller_board/jlcpcb/production_files/GERBER-microcontroller_board.zip!/" />
+    </CLASSES>
+    <JAVADOC />
+    <SOURCES />
+  </library>
+</component>

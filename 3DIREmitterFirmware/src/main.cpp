@@ -15,6 +15,7 @@
 #include "ir_signal.h"
 #include "minidin3_trigger.h"
 #include "opt_sensor.h"
+#include "opt_sync.h"
 #include "rf_trigger.h"
 #include "usb_trigger.h"
 #include "dlplink_sensor.h"
@@ -180,6 +181,16 @@ void setup()
     {
         ir_signal_reset_average_timing();
         ir_signal_free_run_reset();
+    }
+    else if (ir_drive_mode == IR_DRIVE_MODE_FREE_RUNNING_SYNC)
+    {
+        // ADC must be running so the photodiode supplies dip samples,
+        // and the alternating free-run trigger pipeline must be ready --
+        // opt_sync simply realigns the latter's anchor.
+        opt_sensor_init();
+        ir_signal_reset_average_timing();
+        ir_signal_free_run_reset();
+        opt_sync_init();
     }
     Serial.println("init complete");
 }
@@ -388,6 +399,11 @@ void loop()
                                 {
                                     ir_signal_free_run_reset();
                                 }
+                                else if (ir_drive_mode == IR_DRIVE_MODE_FREE_RUNNING_SYNC)
+                                {
+                                    ir_signal_free_run_reset();
+                                    opt_sync_reset();
+                                }
                             }
                         }
                         else if (p == 17)
@@ -422,6 +438,12 @@ void loop()
                                 {
                                     ir_signal_free_run_reset();
                                 }
+                                else if (ir_drive_mode == IR_DRIVE_MODE_FREE_RUNNING_SYNC)
+                                {
+                                    ir_signal_free_run_reset();
+                                    opt_sync_reset();
+                                    opt_sensor_stop();
+                                }
                                 if (temp == IR_DRIVE_MODE_OPTICAL)
                                 {
                                     opt_sensor_init();
@@ -451,6 +473,13 @@ void loop()
                                 {
                                     ir_signal_reset_average_timing();
                                     ir_signal_free_run_reset();
+                                }
+                                else if (temp == IR_DRIVE_MODE_FREE_RUNNING_SYNC)
+                                {
+                                    opt_sensor_init();
+                                    ir_signal_reset_average_timing();
+                                    ir_signal_free_run_reset();
+                                    opt_sync_init();
                                 }
                                 ir_drive_mode = temp;
                             }
@@ -617,6 +646,15 @@ void loop()
     {
         ir_signal_free_run_update();
     }
+    else if (ir_drive_mode == IR_DRIVE_MODE_FREE_RUNNING_SYNC)
+    {
+        // Order matters: opt_sync may have just realigned ir_free_run_next_time
+        // via ir_signal_free_run_set_anchor(); the free-run update then emits
+        // OPEN/CLOSE based on the new anchor. We call sync first so the
+        // anchor change in this iteration is honoured immediately.
+        opt_sync_update();
+        ir_signal_free_run_update();
+    }
 }
 
 // Pin change interrupt service routine
@@ -644,8 +682,11 @@ ISR(ADC_vect)
     {
         dlplink_sensor_adc_isr_handler();
     }
-    else if (ir_drive_mode == IR_DRIVE_MODE_OPTICAL)
+    else if (ir_drive_mode == IR_DRIVE_MODE_OPTICAL ||
+             ir_drive_mode == IR_DRIVE_MODE_FREE_RUNNING_SYNC)
     {
+        // opt_sync reads from the same opt_sensor_readings[] buffer that
+        // opt_sensor_adc_isr_handler() fills, so we share the ADC handler.
         opt_sensor_adc_isr_handler();
     }
     else

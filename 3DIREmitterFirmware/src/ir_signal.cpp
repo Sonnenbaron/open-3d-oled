@@ -197,6 +197,29 @@ void ir_signal_free_run_reset(void)
   sei();
 }
 
+void ir_signal_free_run_set_anchor(uint32_t next_time_us, uint8_t next_eye)
+{
+  // HARD set of the alternating-trigger schedule. Disrupts the LEFT/RIGHT
+  // alternation -- only call this for initial lock or full re-acquire,
+  // never for ongoing drift correction (use ir_signal_free_run_nudge() for that).
+  cli();
+  ir_free_run_next_time = next_time_us;
+  ir_free_run_next_eye  = (next_eye != 0) ? EYE_LEFT : EYE_RIGHT;
+  ir_free_run_active    = true;
+  sei();
+}
+
+void ir_signal_free_run_nudge(int32_t delta_us)
+{
+  // Soft phase nudge: add a signed offset to the next-trigger time WITHOUT
+  // touching the eye state or active flag. Used by opt_sync for ongoing
+  // drift correction so that the LEFT/RIGHT alternation continues
+  // uninterrupted, only the absolute phase shifts.
+  cli();
+  ir_free_run_next_time = (uint32_t)((int32_t)ir_free_run_next_time + delta_us);
+  sei();
+}
+
 void ir_signal_free_run_update(void)
 {
   if (target_frametime == 0)

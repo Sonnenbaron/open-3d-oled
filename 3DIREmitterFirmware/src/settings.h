@@ -36,6 +36,14 @@
 #define IR_DRIVE_MODE_DLP_LINK 4
 #define IR_DRIVE_MODE_DLP_LINK_TRIGGER 5 // D14, D15, D21
 #define IR_DRIVE_MODE_FREE_RUNNING 6 // Use target_frametime to free-run IR timing
+#define IR_DRIVE_MODE_FREE_RUNNING_SYNC 7 // Free-running alternating triggers (same IR signal pattern as mode 6),
+                                          // but the timer anchor is realigned to real (content-changing) panel
+                                          // refreshes detected via the photodiode. Each detected dip is classified
+                                          // as REAL vs FAKE by comparing mean brightness before vs after; only REAL
+                                          // refreshes drive phase corrections. The LEFT trigger is anchored so the
+                                          // OPEN token lands opt_sync_open_offset_us after the real refresh
+                                          // (= roughly mid-hold on a 165 Hz scanout / 60 Hz content panel).
+                                          // See opt_sync.h for tuning and the timing model.
 
 // defaults LCD 2560x1080 60hz
 /*

@@ -47,5 +47,17 @@ void ir_signal_process_trigger(uint8_t left_eye);
 void ir_signal_reset_average_timing(void);
 void ir_signal_free_run_reset(void);
 void ir_signal_free_run_update(void);
+// Used by opt_sync (mode 7) to lock the free-run timer anchor to a real
+// panel refresh detected on the photodiode. Sets the next trigger time
+// (in micros() domain) and which eye should be triggered next.
+// next_eye must be EYE_LEFT or EYE_RIGHT.
+// HARD set -- use only for initial lock / re-acquire, NOT for ongoing
+// drift correction, because forcing next_eye disrupts the alternation.
+void ir_signal_free_run_set_anchor(uint32_t next_time_us, uint8_t next_eye);
+
+// Soft nudge: shift ir_free_run_next_time by delta_us without touching the
+// eye state or active flag. Use this for ongoing drift correction so the
+// LEFT/RIGHT alternation stays intact.
+void ir_signal_free_run_nudge(int32_t delta_us);
 
 #endif /* _IR_SIGNAL_H_ */

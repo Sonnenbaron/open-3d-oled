@@ -1,0 +1,9 @@
+<component name="libraryTable">
+  <library name="GERBER-diy_oled_3d_controller2">
+    <CLASSES>
+      <root url="jar://$PROJECT_DIR$/3DIREmitterHardware/v2.1b/jlcpcb/production_files/GERBER-diy_oled_3d_controller.zip!/" />
+    </CLASSES>
+    <JAVADOC />
+    <SOURCES />
+  </library>
+</component>
