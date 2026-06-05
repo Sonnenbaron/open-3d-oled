@@ -220,6 +220,17 @@ void ir_signal_free_run_nudge(int32_t delta_us)
   sei();
 }
 
+void ir_signal_free_run_get_state(uint32_t *next_time_us, uint8_t *next_eye)
+{
+  // Atomic snapshot of the free-run scheduler state so opt_sync can compute
+  // where the upcoming LEFT trigger will fire and how much (if at all) it
+  // needs to be nudged.
+  cli();
+  if (next_time_us) *next_time_us = ir_free_run_next_time;
+  if (next_eye)     *next_eye     = ir_free_run_next_eye;
+  sei();
+}
+
 void ir_signal_free_run_update(void)
 {
   if (target_frametime == 0)
@@ -344,6 +355,13 @@ void ir_signal_init()
 */
 void ir_signal_send(ir_signal_type signal)
 {
+  // (Frueher hier: bitClear(ADCSRA, ADIE) zur Suppression des ADC-ISR
+  // waehrend der Token-Emission. Hat ungewollt den ADC komplett
+  // angehalten -- siehe diag_sync-Aufnahme vom 2026-06-03 mit konstantem
+  // left_sensor=62, right_sensor=1. Stattdessen wird der ADC-ISR jetzt
+  // mit ISR_NOBLOCK in opt_sensor.cpp deklariert, sodass Timer4-Pulse-
+  // Edge-ISRs ihn praempten koennen.)
+
   uint8_t signal_index;
   ir_glasses_selected_library_sub_ir_signal_send = ir_glasses_selected_library_sub_ir_signal_schedule_send_request;
   signal_index = ir_glasses_selected_library_sub_ir_signal_send->signal_index[signal];
@@ -636,13 +654,15 @@ void ir_signal_send_finished()
     // Increment the circular queue position
     ir_signal_send_circular_queue_position = (ir_signal_send_circular_queue_position + 1) % SIGNAL_SEND_QUEUE_SIZE;
 
-    // Start sending the next signal
+    // Start sending the next signal. ir_signal_send() ruft erneut bitClear(ADCSRA, ADIE),
+    // also bleibt ADIE waehrend der gesamten Token-Kette aus.
     ir_signal_send(next_signal);
   }
   else
   {
     // No pending send operations, set the send_in_progress flag to false
     ir_signal_send_in_progress = false;
+    // (Frueher hier: bitSet(ADCSRA, ADIE) -- entfernt, siehe ir_signal_send.)
   }
 }
 

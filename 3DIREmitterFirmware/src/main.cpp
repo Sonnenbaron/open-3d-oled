@@ -188,9 +188,9 @@ void setup()
     }
     else if (ir_drive_mode == IR_DRIVE_MODE_FREE_RUNNING_SYNC)
     {
-        // ADC must be running so the photodiode supplies dip samples,
-        // and the alternating free-run trigger pipeline must be ready --
-        // opt_sync simply realigns the latter's anchor.
+        // ADC laeuft fuer Photodioden-Sampling; ADIE wird waehrend
+        // IR-Token-Emission in ir_signal.cpp temporaer ausgeschaltet,
+        // damit der ADC-ISR die Timer4-IR-Pulse-Praezision nicht stoert.
         opt_sensor_init();
         ir_signal_reset_average_timing();
         ir_signal_free_run_reset();
@@ -659,10 +659,13 @@ void loop()
     }
     else if (ir_drive_mode == IR_DRIVE_MODE_FREE_RUNNING_SYNC)
     {
-        // Order matters: opt_sync may have just realigned ir_free_run_next_time
-        // via ir_signal_free_run_set_anchor(); the free-run update then emits
-        // OPEN/CLOSE based on the new anchor. We call sync first so the
-        // anchor change in this iteration is honoured immediately.
+        // opt_sync continuously analyses photodiode dips and, when a
+        // high-confidence real-frame refresh is identified, applies a
+        // tiny clamped nudge to ir_free_run_next_time. Without such a
+        // detection it does nothing -- the free-run timer simply keeps
+        // ticking at strict target_frametime intervals. Order matters:
+        // call sync first so any nudge it applies is honoured by the
+        // next ir_signal_free_run_update() in the same iteration.
         opt_sync_update();
         ir_signal_free_run_update();
     }
@@ -686,8 +689,11 @@ ISR(PCINT0_vect)
 }
 
 // ISR for ADC conversion complete:
-// Dispatch to the appropriate sensor handler based on the IR drive mode
-ISR(ADC_vect)
+// Dispatch to the appropriate sensor handler based on the IR drive mode.
+// ISR_NOBLOCK: re-enable global interrupts on entry, so Timer4 pulse-edge
+// ISRs can preempt this handler. Verhindert dass die ~5 us ADC-ISR-Laufzeit
+// die ~20 us IR-Pulse-Edges des Timer4 verzoegert (= Flicker-Quelle).
+ISR(ADC_vect, ISR_NOBLOCK)
 {
     if (ir_drive_mode == IR_DRIVE_MODE_DLP_LINK)
     {

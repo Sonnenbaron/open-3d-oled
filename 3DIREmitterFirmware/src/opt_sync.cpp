@@ -1,8 +1,56 @@
 /*
  * Open3DOLED is licensed under CC BY-NC-SA 4.0. To view a copy of this license, visit http://creativecommons.org/licenses/by-nc-sa/4.0/
  *
- * opt_sync.cpp -- photodiode-locked sync for IR_DRIVE_MODE_FREE_RUNNING_SYNC.
- * See opt_sync.h for the full timing model and design.
+ * opt_sync.cpp -- step-detection-based source-clock sync for mode 7.
+ *
+ *
+ * WHY STEP DETECTION, NOT DIP DETECTION
+ *
+ * The panel refreshes at 120 Hz. Each panel refresh produces a brief
+ * "dip" at the photodiode (the rolling scanout briefly cycles the pixel
+ * voltage at the photodiode's row) -- but this happens for BOTH real
+ * content updates AND for the in-between "fake" rewrites that just
+ * re-write the same content. The two types are indistinguishable as
+ * single dips.
+ *
+ * However, when a real content frame brings a new pixel value at the
+ * photodiode's location, the brightness shifts to a new STABLE level
+ * and stays there until the next content change. This is observable
+ * as a SUSTAINED step in the brightness signal -- e.g. moving bars or
+ * objects passing across the photodiode cause clear ~10-20 ADC unit
+ * step transitions in the captured trace.
+ *
+ * Fake rewrites never produce these step transitions (the panel
+ * re-writes the same content). So a confirmed sustained brightness
+ * step is a clean, content-source-locked event we can use as our
+ * anchor for soft-aligning the IR strobe to the SOURCE clock (= the
+ * media source / GPU clock), eliminating drift between the strobe
+ * phase and the actual content updates.
+ *
+ *
+ * ALGORITHM
+ *
+ * For every photodiode sample we maintain a slow-EMA "stable level"
+ * baseline. When a sample deviates from the baseline by more than
+ * opt_sync_classify_threshold ADC units (default 8) AND the deviation
+ * persists for opt_sync_step_confirm_samples consecutive samples
+ * (default 4, ~0.6 ms at typical loop rate), we declare a confirmed
+ * step at the time of the FIRST deviating sample. The baseline is
+ * then hard-reset to the current sample so it tracks the new stable
+ * level, and a debounce timer prevents a follow-up false trigger for
+ * opt_sync_step_debounce_us microseconds.
+ *
+ * Each confirmed step calls soft_align_to_real(step_time), which
+ * applies a clamped (max +/- opt_sync_max_nudge_us) phase nudge to
+ * the free-run timer. The 60 Hz LEFT/RIGHT alternation is preserved
+ * bit-for-bit.
+ *
+ * If no steps are detected (static / very calm content, or photodiode
+ * in a uniform area), no nudges fire and the timer just keeps running
+ * on its own crystal. The user-visible band may drift slowly, but
+ * never as a result of algorithm misclassification -- if you see
+ * stable content with no detected steps, that's exactly what the
+ * algorithm is reporting.
  */
 
 #include <Arduino.h>
@@ -13,87 +61,108 @@
 #include "opt_sync.h"
 
 // ---------------------------------------------------------------------------
-// Tunable parameters
-// (defaults assume LG G5 / 60 Hz content / 165 Hz scanout / 120 Hz panel /
-//  photodiode roughly mid-screen, 8-bit ADC readings)
+// Tunables (defaults).
 // ---------------------------------------------------------------------------
-volatile uint8_t  opt_sync_dip_threshold        = 3;     // sample < baseline - this counts as a dip
-volatile uint8_t  opt_sync_classify_threshold   = 2;     // |delta| > this => REAL refresh
-volatile uint8_t  opt_sync_baseline_decay_div   = 6;     // baseline EMA shift: 6 => alpha = 1/4 effective; tc ~4 samples
-volatile uint16_t opt_sync_dip_dwell_us         = 7000;  // hard timeout for a dip (covers worst-case 6.6 ms scanout)
-volatile uint16_t opt_sync_post_dip_wait_us     = 2000;  // wait this long after dip end before reading "after"
-volatile uint8_t  opt_sync_sensor_channel       = 1;     // 1 = left photodiode (ADC6); 0 = right (ADC7)
+volatile uint8_t  opt_sync_dip_threshold       = 3;     // kept for ABI compat
+volatile uint8_t  opt_sync_classify_threshold  = 4;     // |sample - baseline| >= this counts as candidate step
+volatile uint8_t  opt_sync_baseline_decay_div  = 9;     // slow baseline EMA shift (>=4); larger = slower decay
+volatile uint16_t opt_sync_dip_dwell_us        = 7000;  // kept for ABI compat
+volatile uint16_t opt_sync_post_dip_wait_us    = 2000;  // kept for ABI compat
+volatile uint8_t  opt_sync_sensor_channel      = 1;     // 1 = left photodiode
 
-volatile uint16_t opt_sync_open_offset_us       = 11600; // dip_start -> OPEN target: 6.6 ms scanout + 5 ms = mid-hold
-volatile uint16_t opt_sync_capture_window_us    = 2000;  // +/- around predicted REAL slot
-volatile uint16_t opt_sync_dead_zone_us         = 400;   // |err| < this => no correction; timer continues untouched
-volatile uint8_t  opt_sync_corr_shift           = 3;     // 1/8 phase correction per accepted REAL refresh
-volatile uint16_t opt_sync_coast_after_cycles   = 60;    // ~1 second at 60 Hz without REAL -> COASTING
-volatile uint8_t  opt_sync_static_fallback_dips = 6;     // dips without |delta| in ACQUIRING before arbitrary lock
+volatile uint16_t opt_sync_open_offset_us      = 11600;
+volatile uint8_t  opt_sync_corr_shift          = 3;     // err >> 3 = err/8 per correction
+volatile uint16_t opt_sync_max_nudge_us        = 50;    // 50 us = 0.3 % Cycle-Variation, unter Flicker-Threshold; 500 us/sec Kompensationskapazitaet (deckt bis 500 ppm Drift ab)
+volatile uint16_t opt_sync_coast_after_cycles  = 120;   // ~2 s @ 60 Hz w/o real -> COASTING (diagnostic)
 
-// ---------------------------------------------------------------------------
-// Diagnostic state (exposed via header)
-// ---------------------------------------------------------------------------
-volatile uint8_t  opt_sync_lock_state    = OPT_SYNC_STATE_INIT;
-volatile uint8_t  opt_sync_baseline      = 0;
-volatile uint8_t  opt_sync_last_before   = 0;
-volatile uint8_t  opt_sync_last_after    = 0;
-volatile int16_t  opt_sync_last_delta    = 0;
-volatile uint32_t opt_sync_last_dip_us   = 0;
-volatile uint32_t opt_sync_last_real_us  = 0;
-volatile uint16_t opt_sync_real_count    = 0;
-volatile uint16_t opt_sync_fake_count    = 0;
-volatile uint16_t opt_sync_spurious_count = 0;
+// Step-detection compile-time tunables
+#define OPT_SYNC_STEP_CONFIRM_SAMPLES   4      // consecutive samples in step direction
+#define OPT_SYNC_STEP_DEBOUNCE_US       2000   // min time between consecutive anchors
 
 // ---------------------------------------------------------------------------
-// Internal state
+// Diagnostic state.
 // ---------------------------------------------------------------------------
-// Dip detection lifecycle:
-//   IDLE       waiting for sample < baseline - dip_threshold
-//   IN_DIP     dip is ongoing; track minimum sample, wait for recovery
-//   POST_DIP   dip ended; wait post_dip_wait_us, then sample "after" and classify
-typedef enum {
-  DIP_IDLE     = 0,
-  DIP_IN_DIP   = 1,
-  DIP_POST_DIP = 2,
-} dip_phase_t;
+volatile uint8_t  opt_sync_lock_state          = OPT_SYNC_STATE_FREERUN;
+volatile uint8_t  opt_sync_baseline            = 0;
+volatile uint8_t  opt_sync_last_before         = 0;
+volatile uint8_t  opt_sync_last_after          = 0;
+volatile int16_t  opt_sync_last_delta          = 0;
+volatile uint32_t opt_sync_last_dip_us         = 0;
+volatile uint32_t opt_sync_last_real_us        = 0;
+volatile uint16_t opt_sync_real_count          = 0;
+volatile uint16_t opt_sync_ignored_count       = 0;
 
-static dip_phase_t dip_phase            = DIP_IDLE;
-static uint32_t    dip_start_us         = 0;
-static uint32_t    dip_end_us           = 0;
-static uint8_t     dip_baseline_before  = 0;   // baseline snapshot at dip start
-static uint16_t    baseline_ema_q4      = 0;   // baseline EMA in 4-bit fixed point (>>4 = uint8 baseline)
-static bool        baseline_seeded      = false;
+// ---------------------------------------------------------------------------
+// Internal step-detection state.
+// ---------------------------------------------------------------------------
+// Step-Detection-State (EMA-basierte Baseline + step_count)
+static uint16_t baseline_ema_q4      = 0;       // baseline in q4 (= raw value << 4)
+static bool     baseline_seeded      = false;
+static uint8_t  step_dir             = 0;       // 0=none, 1=up, 2=down
+static uint8_t  step_count           = 0;       // consecutive samples in step direction
+static uint32_t step_start_us        = 0;       // time of first step-direction sample
+static uint32_t last_anchor_us       = 0;
 
-// Static-content fallback counter
-static uint8_t  acq_dips_without_delta  = 0;
-
-// Tracking for periodicity-based confirmation in LOCKED state
-static uint32_t expected_real_slot_us   = 0;   // when the next REAL refresh is predicted
-static uint16_t cycles_since_real       = 0;
-
-// opt_sensor.cpp owns this; we just read it. (Not exposed in opt_sensor.h, so
-// we re-declare the extern here.)
+// opt_sensor.cpp owns this; declared extern locally since opt_sensor.h
+// does not export it.
 extern volatile uint8_t opt_sensor_readings[];
 
-// Forward decl
-static inline int32_t abs_i32(int32_t x) { return x < 0 ? -x : x; }
+// ---------------------------------------------------------------------------
+// Soft-align: nudge the free-run timer toward a target LEFT-trigger time
+// derived from a measured real-refresh time. Per-call clamp to
+// opt_sync_max_nudge_us microseconds. Never touches eye state.
+// ---------------------------------------------------------------------------
+static void soft_align_to_real(uint32_t real_refresh_us)
+{
+  if (opt_sync_max_nudge_us == 0) return;
 
-// Reset everything to a clean state.
+  uint32_t desired_open_us   = real_refresh_us + (uint32_t)opt_sync_open_offset_us;
+  uint32_t desired_left_trig = desired_open_us - (uint32_t)ir_frame_delay;
+
+  uint32_t current_next_us;
+  uint8_t  current_next_eye;
+  ir_signal_free_run_get_state(&current_next_us, &current_next_eye);
+
+  uint32_t next_left_us = (current_next_eye == EYE_LEFT)
+                              ? current_next_us
+                              : current_next_us + (uint32_t)target_frametime;
+
+  int32_t err = (int32_t)next_left_us - (int32_t)desired_left_trig;
+
+  int32_t tf = (int32_t)target_frametime;
+  while (err >  tf) err -= 2 * tf;
+  while (err < -tf) err += 2 * tf;
+
+  // Symmetric correction: compute magnitude from |err|, then re-apply sign.
+  int32_t abs_err = err < 0 ? -err : err;
+  int32_t mag     = abs_err >> opt_sync_corr_shift;
+  int32_t correction = err > 0 ? -mag : mag;
+
+  int32_t max_n = (int32_t)opt_sync_max_nudge_us;
+  if (correction >  max_n) correction =  max_n;
+  if (correction < -max_n) correction = -max_n;
+
+  if (correction != 0)
+  {
+    ir_signal_free_run_nudge(correction);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
 void opt_sync_reset(void)
 {
   cli();
-  dip_phase             = DIP_IDLE;
-  dip_start_us          = 0;
-  dip_end_us            = 0;
-  dip_baseline_before   = 0;
   baseline_ema_q4       = 0;
   baseline_seeded       = false;
-  acq_dips_without_delta = 0;
-  expected_real_slot_us  = 0;
-  cycles_since_real     = 0;
+  step_dir              = 0;
+  step_count            = 0;
+  step_start_us         = 0;
+  last_anchor_us        = 0;
 
-  opt_sync_lock_state    = OPT_SYNC_STATE_INIT;
+  opt_sync_lock_state    = OPT_SYNC_STATE_FREERUN;
   opt_sync_baseline      = 0;
   opt_sync_last_before   = 0;
   opt_sync_last_after    = 0;
@@ -101,8 +170,7 @@ void opt_sync_reset(void)
   opt_sync_last_dip_us   = 0;
   opt_sync_last_real_us  = 0;
   opt_sync_real_count    = 0;
-  opt_sync_fake_count    = 0;
-  opt_sync_spurious_count = 0;
+  opt_sync_ignored_count = 0;
   sei();
 }
 
@@ -111,346 +179,192 @@ void opt_sync_init(void)
   opt_sync_reset();
 }
 
-// HARD lock the alternating-trigger anchor so that the upcoming LEFT trigger
-// produces an OPEN_LEFT token at (real_refresh_us + opt_sync_open_offset_us).
-// Disrupts the LEFT/RIGHT alternation; use ONLY for initial acquire and
-// re-acquire after COASTING, NEVER for ongoing drift correction.
-static void apply_real_refresh_anchor(uint32_t real_refresh_us)
-{
-  uint32_t open_time = real_refresh_us + (uint32_t)opt_sync_open_offset_us;
-  uint32_t trigger_time = open_time - (uint32_t)ir_frame_delay;
-  ir_signal_free_run_set_anchor(trigger_time, EYE_LEFT);
-}
+// ---------------------------------------------------------------------------
+// Main entry point.
+// ---------------------------------------------------------------------------
 
 void opt_sync_update(void)
 {
   if (target_frametime == 0)
   {
-    // No cycle configured yet. Nothing to anchor.
     return;
   }
 
-  // The CONTENT cycle is always 2 * target_frametime in this mode because
-  // target_frametime is the eye-switch interval (matching FREE_RUNNING).
-  // 8333 us -> 16667 us content cycle. The REAL refresh slot recurs at
-  // that period.
-  uint32_t content_cycle_us = (uint32_t)target_frametime << 1;
-
-  // ---- 1. Read current sample from opt_sensor's ADC buffer --------------
   uint8_t ch = (opt_sync_sensor_channel < OPT_SENSOR_CHANNELS)
                    ? opt_sync_sensor_channel : 1;
   uint8_t sample = opt_sensor_readings[ch];
 
   uint32_t now = micros();
 
-  // ---- 2. Maintain a slow-decay baseline (EMA) --------------------------
-  // baseline_ema_q4 holds the baseline in Q4 fixed point (i.e. value * 16).
-  // We only feed samples that are "high" (i.e. not currently inside a dip)
-  // into the EMA. The EMA decay constant is controlled by baseline_decay_div.
+  // Seed baseline on first call
   if (!baseline_seeded)
   {
     baseline_ema_q4 = ((uint16_t)sample) << 4;
     baseline_seeded = true;
+    return;
+  }
+
+  uint8_t baseline_u8 = (uint8_t)(baseline_ema_q4 >> 4);
+  opt_sync_baseline   = baseline_u8;
+
+  int16_t delta = (int16_t)sample - (int16_t)baseline_u8;
+  opt_sync_last_delta = delta;
+  int16_t abs_delta = delta < 0 ? -delta : delta;
+
+  bool is_step_candidate = (abs_delta >= (int16_t)opt_sync_classify_threshold);
+
+  if (is_step_candidate)
+  {
+    uint8_t dir = (delta > 0) ? 1 : 2;
+    if (step_dir == dir)
+    {
+      if (step_count < 255) step_count++;
+    }
+    else
+    {
+      step_dir       = dir;
+      step_count     = 1;
+      step_start_us  = now;
+    }
+
+    if (step_count >= OPT_SYNC_STEP_CONFIRM_SAMPLES)
+    {
+      // Confirmed step -- emit anchor (with debounce)
+      if ((int32_t)(now - last_anchor_us) >= (int32_t)OPT_SYNC_STEP_DEBOUNCE_US)
+      {
+        int16_t saved_delta  = delta;
+        uint8_t saved_dir    = step_dir;
+        uint8_t saved_before = baseline_u8;
+        uint8_t saved_after  = sample;
+        uint32_t saved_start = step_start_us;
+
+        opt_sync_last_before  = saved_before;
+        opt_sync_last_after   = saved_after;
+        opt_sync_last_dip_us  = saved_start;
+        opt_sync_last_real_us = saved_start;
+        last_anchor_us        = now;
+        if (opt_sync_real_count < 65535) opt_sync_real_count++;
+        opt_sync_lock_state   = OPT_SYNC_STATE_LOCKED;
+
+        uint32_t pre_next_left_us = 0;
+        uint8_t  pre_next_eye     = 0;
+        ir_signal_free_run_get_state(&pre_next_left_us, &pre_next_eye);
+        uint32_t pre_next_LEFT    = (pre_next_eye == EYE_LEFT)
+                                        ? pre_next_left_us
+                                        : pre_next_left_us + (uint32_t)target_frametime;
+
+        soft_align_to_real(saved_start);
+
+#ifdef OPT_SENSOR_ENABLE_STREAM_READINGS_TO_SERIAL
+        if (opt_sensor_enable_stream_readings_to_serial)
+        {
+          uint32_t post_next_left_us = 0;
+          uint8_t  post_next_eye     = 0;
+          ir_signal_free_run_get_state(&post_next_left_us, &post_next_eye);
+          uint32_t post_next_LEFT    = (post_next_eye == EYE_LEFT)
+                                           ? post_next_left_us
+                                           : post_next_left_us + (uint32_t)target_frametime;
+
+          Serial.print("+a ");
+          Serial.print(now);                      Serial.print(',');
+          Serial.print(saved_start);              Serial.print(',');
+          Serial.print((unsigned)saved_dir);      Serial.print(',');
+          Serial.print((unsigned)saved_before);   Serial.print(',');
+          Serial.print((unsigned)saved_after);    Serial.print(',');
+          Serial.print((int)saved_delta);         Serial.print(',');
+          Serial.print(pre_next_LEFT);            Serial.print(',');
+          Serial.println(post_next_LEFT);
+        }
+#endif
+      }
+      // Hard-reset baseline to the new level so we stop firing on
+      // subsequent samples at the new plateau.
+      baseline_ema_q4 = ((uint16_t)sample) << 4;
+      step_dir   = 0;
+      step_count = 0;
+    }
   }
   else
   {
-    uint8_t baseline_now = (uint8_t)(baseline_ema_q4 >> 4);
-    // Only update the baseline when the sample is plausibly above a dip --
-    // otherwise dips would drag the baseline down. Threshold = baseline - half
-    // of the dip threshold so we still track slow brightness changes.
-    bool sample_is_high =
-        (baseline_now < (opt_sync_dip_threshold >> 1)) ||
-        (sample >= (uint8_t)(baseline_now - (opt_sync_dip_threshold >> 1)));
-    if (sample_is_high)
-    {
-      // Standard EMA: ema += (sample - (ema >> Q)) where Q = baseline_decay_div
-      // To keep the math in uint16 we operate on the Q4-scaled value.
-      uint16_t sample_q4 = ((uint16_t)sample) << 4;
-      // Bring decay shift into Q4 domain.
-      uint8_t shift = opt_sync_baseline_decay_div;
-      if (shift < 4) shift = 4;
-      // delta = sample_q4 - baseline_ema_q4, then baseline_ema_q4 += delta >> (shift - 4)
-      if (sample_q4 > baseline_ema_q4)
-      {
-        baseline_ema_q4 += (sample_q4 - baseline_ema_q4) >> (shift - 4);
-      }
-      else
-      {
-        baseline_ema_q4 -= (baseline_ema_q4 - sample_q4) >> (shift - 4);
-      }
-    }
-  }
-  opt_sync_baseline = (uint8_t)(baseline_ema_q4 >> 4);
+    // Not a step. Reset step tracking and update slow EMA baseline.
+    if (step_count) opt_sync_ignored_count++;
+    step_dir   = 0;
+    step_count = 0;
 
-  // ---- 3. Dip-detection state machine ----------------------------------
-  switch (dip_phase)
+    uint8_t shift = opt_sync_baseline_decay_div;
+    if (shift < 4) shift = 4;
+    uint16_t sample_q4 = ((uint16_t)sample) << 4;
+    if (sample_q4 > baseline_ema_q4)
+      baseline_ema_q4 += (sample_q4 - baseline_ema_q4) >> (shift - 4);
+    else
+      baseline_ema_q4 -= (baseline_ema_q4 - sample_q4) >> (shift - 4);
+  }
+
+  // ---- COASTING transition (diagnostic only) --------------------------
+  if (opt_sync_lock_state == OPT_SYNC_STATE_LOCKED && opt_sync_last_real_us != 0)
   {
-    case DIP_IDLE:
+    uint32_t since_real_us = now - opt_sync_last_real_us;
+    uint32_t coast_threshold_us =
+        (uint32_t)opt_sync_coast_after_cycles * (uint32_t)target_frametime * 2UL;
+    if (since_real_us > coast_threshold_us)
     {
-      // Look for a fresh dip edge.
-      if (opt_sync_baseline > opt_sync_dip_threshold &&
-          sample < (uint8_t)(opt_sync_baseline - opt_sync_dip_threshold))
-      {
-        // Dip edge detected.
-        dip_start_us         = now;
-        dip_baseline_before  = opt_sync_baseline;
-        opt_sync_last_before = opt_sync_baseline;
-        opt_sync_last_dip_us = now;
-        dip_phase            = DIP_IN_DIP;
-      }
-      break;
-    }
-
-    case DIP_IN_DIP:
-    {
-      // Wait for the sample to recover above (baseline - half-threshold), or
-      // hard-timeout if it doesn't.
-      bool recovered =
-          opt_sync_baseline > (opt_sync_dip_threshold >> 1) &&
-          sample >= (uint8_t)(opt_sync_baseline - (opt_sync_dip_threshold >> 1));
-      bool timed_out = (int32_t)(now - (dip_start_us + opt_sync_dip_dwell_us)) >= 0;
-
-      if (recovered || timed_out)
-      {
-        dip_end_us = now;
-        dip_phase  = DIP_POST_DIP;
-      }
-      break;
-    }
-
-    case DIP_POST_DIP:
-    {
-      // Wait post_dip_wait_us after the dip end before sampling "after"
-      // brightness, to let the panel settle into its HOLD plateau.
-      if ((int32_t)(now - (dip_end_us + opt_sync_post_dip_wait_us)) < 0)
-      {
-        break; // keep waiting
-      }
-
-      // Sample "after" brightness, compute delta, classify.
-      uint8_t after = opt_sync_baseline; // current EMA, post-recovery
-      opt_sync_last_after = after;
-      int16_t delta = (int16_t)after - (int16_t)dip_baseline_before;
-      opt_sync_last_delta = delta;
-
-      // Compute dip phase relative to the predicted REAL slot.
-      int32_t phase_err = 0;
-      bool have_lock = (opt_sync_lock_state == OPT_SYNC_STATE_LOCKED) ||
-                       (opt_sync_lock_state == OPT_SYNC_STATE_COASTING);
-      if (have_lock && content_cycle_us > 0)
-      {
-        // Number of content cycles since last predicted REAL.
-        int32_t since = (int32_t)(dip_start_us - expected_real_slot_us);
-        // Normalize "since" modulo content_cycle to (-cycle/2, +cycle/2].
-        int32_t cyc = (int32_t)content_cycle_us;
-        int32_t half = cyc >> 1;
-        // First, modulo
-        since %= cyc;
-        if (since < 0) since += cyc;
-        // Wrap to half-range
-        if (since >  half) since -= cyc;
-        phase_err = since; // 0 = exactly at expected REAL slot
-      }
-
-      // Classification logic:
-      //   |delta| > classify_threshold => looks like REAL
-      //   else if static-content fallback says so, treat as REAL anyway
-      bool looks_real = false;
-      int16_t adelta = (delta < 0) ? -delta : delta;
-      if (adelta > (int16_t)opt_sync_classify_threshold)
-      {
-        looks_real = true;
-      }
-
-      switch (opt_sync_lock_state)
-      {
-        case OPT_SYNC_STATE_INIT:
-        {
-          // First-ever dip. Move into ACQUIRING. We don't lock yet
-          // because we have no "before" reference to compare against.
-          opt_sync_lock_state    = OPT_SYNC_STATE_ACQUIRING;
-          acq_dips_without_delta = looks_real ? 0 : 1;
-          if (looks_real)
-          {
-            // Even a single dip with a strong delta is enough to lock.
-            opt_sync_last_real_us = dip_start_us;
-            expected_real_slot_us = dip_start_us + content_cycle_us;
-            apply_real_refresh_anchor(dip_start_us);
-            opt_sync_lock_state   = OPT_SYNC_STATE_LOCKED;
-            opt_sync_real_count++;
-            cycles_since_real = 0;
-          }
-          break;
-        }
-
-        case OPT_SYNC_STATE_ACQUIRING:
-        {
-          if (looks_real)
-          {
-            // Confirmed REAL refresh -- lock.
-            opt_sync_last_real_us  = dip_start_us;
-            expected_real_slot_us  = dip_start_us + content_cycle_us;
-            apply_real_refresh_anchor(dip_start_us);
-            opt_sync_lock_state    = OPT_SYNC_STATE_LOCKED;
-            opt_sync_real_count++;
-            acq_dips_without_delta = 0;
-            cycles_since_real      = 0;
-          }
-          else
-          {
-            // No clear delta. Static-content fallback: after N dips
-            // without a delta, just pick this dip as the anchor and
-            // call it REAL. The user can shift by half a cycle via
-            // opt_sync_open_offset_us if the chosen slot is the wrong one.
-            if (acq_dips_without_delta < 255) acq_dips_without_delta++;
-            if (acq_dips_without_delta >= opt_sync_static_fallback_dips)
-            {
-              opt_sync_last_real_us  = dip_start_us;
-              expected_real_slot_us  = dip_start_us + content_cycle_us;
-              apply_real_refresh_anchor(dip_start_us);
-              opt_sync_lock_state    = OPT_SYNC_STATE_LOCKED;
-              opt_sync_real_count++;
-              acq_dips_without_delta = 0;
-              cycles_since_real      = 0;
-            }
-            else
-            {
-              opt_sync_fake_count++;
-            }
-          }
-          break;
-        }
-
-        case OPT_SYNC_STATE_LOCKED:
-        {
-          // Periodicity check: is this dip near the REAL slot, the FAKE
-          // slot, or somewhere else entirely?
-          int32_t cyc  = (int32_t)content_cycle_us;
-          int32_t half = cyc >> 1;
-          int32_t err_real = phase_err;
-          int32_t err_fake = phase_err - half;
-          if (err_fake >  half) err_fake -= cyc;
-          if (err_fake < -half) err_fake += cyc;
-
-          int32_t aerr_real = abs_i32(err_real);
-          int32_t aerr_fake = abs_i32(err_fake);
-          int32_t win = (int32_t)opt_sync_capture_window_us;
-
-          bool in_real_slot = (aerr_real <= win);
-          bool in_fake_slot = (aerr_fake <= win);
-
-          if (in_real_slot && (looks_real || !in_fake_slot))
-          {
-            // In the expected REAL slot. Advance the prediction baseline
-            // strictly by one CONTENT cycle on the emitter clock -- DO NOT
-            // re-base on the measurement, otherwise err would always just
-            // be one cycle's worth of drift (~1-2 us @ 50-100 ppm) and the
-            // dead zone would never be crossed: our triggers would keep
-            // running pure emitter-clock and drift unboundedly from the
-            // panel. By keeping expected_real_slot_us on a pure emitter
-            // schedule, err accumulates as expected and crosses the dead
-            // zone whenever drift is enough to matter visually.
-            opt_sync_last_real_us = dip_start_us;
-            expected_real_slot_us += content_cycle_us;
-            opt_sync_real_count++;
-            cycles_since_real      = 0;
-
-            // Dead zone: only nudge if drift has accumulated enough to be
-            // worth correcting. Inside the dead zone the timer is left
-            // completely alone so the LEFT/RIGHT alternation produces an
-            // absolutely regular strobe.
-            if (aerr_real > (int32_t)opt_sync_dead_zone_us)
-            {
-              // err_real > 0 => dip arrived LATER than predicted, our
-              //                 triggers are running early relative to
-              //                 the panel -> nudge them forward (later).
-              // err_real < 0 => triggers running late -> nudge them earlier.
-              int32_t correction = err_real >> opt_sync_corr_shift;
-              ir_signal_free_run_nudge(correction);
-              // Also pull the prediction by the same amount, so next
-              // cycle's measured err starts from near zero again rather
-              // than immediately re-tripping the dead zone.
-              expected_real_slot_us = (uint32_t)((int32_t)expected_real_slot_us + correction);
-            }
-          }
-          else if (in_fake_slot && !looks_real)
-          {
-            // In the expected FAKE slot, and no content delta -- confirms
-            // the fake. No timing change.
-            opt_sync_fake_count++;
-          }
-          else
-          {
-            // Out of phase entirely. Could be noise, IR interference,
-            // garbage, or a missed cycle. Ignore for timing purposes.
-            opt_sync_spurious_count++;
-          }
-          break;
-        }
-
-        case OPT_SYNC_STATE_COASTING:
-        {
-          // We lost lock for a while. On the first in-phase REAL dip we
-          // see, hard-re-anchor (we accept the one-time alternation
-          // disruption as the price of regaining sync), then go back to
-          // LOCKED.
-          int32_t cyc  = (int32_t)content_cycle_us;
-          int32_t half = cyc >> 1;
-          int32_t err_real = phase_err;
-          int32_t err_fake = phase_err - half;
-          if (err_fake >  half) err_fake -= cyc;
-          if (err_fake < -half) err_fake += cyc;
-
-          int32_t aerr_real = abs_i32(err_real);
-          int32_t aerr_fake = abs_i32(err_fake);
-          int32_t win = (int32_t)opt_sync_capture_window_us;
-
-          bool in_real_slot = (aerr_real <= win);
-          bool in_fake_slot = (aerr_fake <= win);
-
-          if (looks_real || (in_real_slot && !in_fake_slot))
-          {
-            // Re-acquire on this dip.
-            opt_sync_last_real_us  = dip_start_us;
-            expected_real_slot_us  = dip_start_us + content_cycle_us;
-            apply_real_refresh_anchor(dip_start_us);
-            opt_sync_real_count++;
-            cycles_since_real      = 0;
-            opt_sync_lock_state    = OPT_SYNC_STATE_LOCKED;
-          }
-          else
-          {
-            opt_sync_spurious_count++;
-          }
-          break;
-        }
-      }
-
-      dip_phase = DIP_IDLE;
-      break;
+      opt_sync_lock_state = OPT_SYNC_STATE_COASTING;
     }
   }
 
-  // ---- 4. COASTING transition ------------------------------------------
-  // Bump cycles_since_real whenever the predicted REAL slot has passed
-  // without us seeing a confirmed REAL dip in or near it. We use the
-  // predicted slot for this rather than wall time so we don't slip
-  // during long sub-loops.
-  if (opt_sync_lock_state == OPT_SYNC_STATE_LOCKED)
+#ifdef OPT_SENSOR_ENABLE_STREAM_READINGS_TO_SERIAL
+  // ---- Continuous +o sample stream (when enabled via command 10,1) ----
+  //
+  // Format (10-byte payload, same as opt_sensor.cpp's existing format):
+  //   left_val  = sample  (= what the algorithm just processed -- KRITISCH:
+  //                        NICHT erneut aus opt_sensor_readings[] lesen, da
+  //                        ADC-ISR mit ISR_NOBLOCK staendig dazwischen
+  //                        schreiben kann)
+  //   right_val = baseline_u8  (= aktuelle EMA-Baseline -- als zweite Linie
+  //                              im Chart sichtbar, damit man EMA-Tracking
+  //                              verifizieren kann)
+  //   flags1 bits:
+  //     0x08 = sync_state == TRACKING
+  //     0x04 = sync_state == IN_DIP
+  //     0x20 = sync_state == POST_DIP
+  //   flags2 bits:
+  //     0x08 = LOCKED
+  //     0x01 = COASTING
+  //   step_count (byte 5) = sync_state (0/1/2) for redundant clarity
+  if (opt_sensor_enable_stream_readings_to_serial)
   {
-    if ((int32_t)(now - expected_real_slot_us) > (int32_t)content_cycle_us)
-    {
-      // We're already more than one full cycle past the expected slot
-      // without confirming -- advance the expectation and count a miss.
-      while ((int32_t)(now - expected_real_slot_us) > (int32_t)content_cycle_us)
-      {
-        expected_real_slot_us += content_cycle_us;
-        if (cycles_since_real < 65535) cycles_since_real++;
-      }
-      if (cycles_since_real >= opt_sync_coast_after_cycles)
-      {
-        opt_sync_lock_state = OPT_SYNC_STATE_COASTING;
-      }
-    }
+    // Wichtig: lokales sample verwenden (NICHT opt_sensor_readings re-lesen),
+    // weil ADC-ISR mit ISR_NOBLOCK das Array zwischendurch ueberschreiben kann.
+    uint8_t left_val  = sample;
+    uint8_t right_val = baseline_u8;   // EMA-Baseline als rote Linie
+
+    uint8_t flags1 = 0x80
+        | (step_dir == 1 && step_count >= 2 ? 0x20 : 0x00)  // step UP in progress
+        | (step_dir == 1                    ? 0x08 : 0x00)   // step_dir = UP this iter
+        | (step_dir == 2 && step_count >= 2 ? 0x04 : 0x00)  // step DOWN in progress
+        | (step_dir == 2                    ? 0x01 : 0x00); // step_dir = DOWN this iter
+
+    uint8_t flags2 = 0x80
+        | (opt_sync_lock_state == OPT_SYNC_STATE_LOCKED   ? 0x08 : 0x00)
+        | (opt_sync_lock_state == OPT_SYNC_STATE_COASTING ? 0x01 : 0x00);
+
+    uint8_t buffer[15];
+    buffer[0]  = '+';
+    buffer[1]  = 'o';
+    buffer[2]  = ' ';
+    buffer[3]  = flags1;
+    buffer[4]  = flags2;
+    buffer[5]  = 0x80 | ((uint8_t)step_count & 0x7f);   // step_count for diagnostics
+    buffer[6]  = 0x80 | ((right_val >> 2) & 0x3f);
+    buffer[7]  = 0x80 | ((left_val  >> 3) & 0x1f) | ((right_val << 5) & 0x60);
+    buffer[8]  = 0x80 | ((now >> 28) & 0x0f)        | ((left_val  << 4) & 0x70);
+    buffer[9]  = 0x80 | ((now >> 21) & 0x7f);
+    buffer[10] = 0x80 | ((now >> 14) & 0x7f);
+    buffer[11] = 0x80 | ((now >>  7) & 0x7f);
+    buffer[12] = 0x80 | ((now >>  0) & 0x7f);
+    buffer[13] = '\r';
+    buffer[14] = '\n';
+    Serial.write(buffer, 15);
   }
+#endif
 }

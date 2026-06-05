@@ -60,4 +60,9 @@ void ir_signal_free_run_set_anchor(uint32_t next_time_us, uint8_t next_eye);
 // LEFT/RIGHT alternation stays intact.
 void ir_signal_free_run_nudge(int32_t delta_us);
 
+// Read-only access for opt_sync: returns the currently-scheduled next
+// trigger time (in micros() domain) and which eye it will fire (EYE_LEFT
+// or EYE_RIGHT). Reads are atomic.
+void ir_signal_free_run_get_state(uint32_t *next_time_us, uint8_t *next_eye);
+
 #endif /* _IR_SIGNAL_H_ */

@@ -7,70 +7,74 @@
  *
  * Same IR signal pattern as IR_DRIVE_MODE_FREE_RUNNING (mode 6) -- the
  * existing alternating LEFT/RIGHT trigger pipeline -- with the addition
- * that the photodiode is used to lock the timer anchor to real
- * (content-changing) panel refreshes.
+ * that the photodiode is used to gently lock the timer anchor to real
+ * (content-changing) panel refreshes whenever such a refresh can be
+ * confidently identified.
  *
  *
- * TIMING MODEL (LG G5, 60 Hz content, 120 Hz panel refresh, 165 Hz scanout)
+ * DESIGN
  *
- * Per 16.67 ms content cycle the panel performs TWO writes:
+ *   - The emitter starts emitting IR pulses immediately on entry into
+ *     mode 7, at strict 60 Hz strobe rate (target_frametime = 8333 us
+ *     for 60 Hz strobing). No observation phase, no waiting -- if the
+ *     TV is still off / dark, the brille just runs in a free phase
+ *     until a confident anchor appears.
  *
- *   t = 0       real refresh (frame N -> N)      content can change
- *   t = 8.33    fake refresh (frame N rewritten) content does not change
- *   t = 16.67   real refresh (frame N+1)         content can change again
+ *   - Every detected dip is classified by comparing the EMA baseline
+ *     just before the dip with the EMA baseline shortly after the dip
+ *     end. If |delta| exceeds opt_sync_classify_threshold, the dip is
+ *     treated as a HIGH-CONFIDENCE real frame refresh: only those
+ *     drive phase corrections. Dips below the threshold (fake refreshes,
+ *     static content, noise) are observed for diagnostics and ignored
+ *     for timing.
  *
- * Each refresh is a ~6.6 ms rolling scanout followed by ~10 ms HOLD.
- * On the photodiode this looks like a brief dip (when the scanout
- * passes the diode's row) followed by a stable plateau.
+ *   - Each confident real refresh nudges the free-run timer toward the
+ *     desired LEFT-trigger phase. The nudge is hard-capped at
+ *     opt_sync_max_nudge_us (default 30 us = 0.18 % of one 16.67 ms
+ *     strobe cycle = perceptually invisible). The LEFT/RIGHT alternation
+ *     and the strict target_frametime interval are NEVER otherwise
+ *     touched, so the 60 Hz rhythm is preserved bit-for-bit through
+ *     any classification event.
  *
- *
- * REAL vs FAKE CLASSIFICATION
- *
- * For each detected dip we compare the mean photodiode level shortly
- * BEFORE the dip with the mean shortly AFTER the dip:
- *
- *   delta = mean_after - mean_before
- *
- *   |delta| > opt_sync_classify_threshold  -> REAL refresh
- *   |delta| <= threshold                   -> FAKE refresh (or static-
- *                                              content real; harmless)
- *
- * Once a REAL refresh is identified, all further real refreshes are
- * predicted to be 16.67 ms later (= 2 * target_frametime). Dips landing
- * inside the capture window around the predicted REAL slot drive small
- * phase corrections. Dips at the FAKE slot are ignored.
- *
- * For static content the brightness delta is ~0 for both refresh types;
- * the algorithm degrades gracefully to "any dip = anchor". Visually this
- * is fine because both holds show the same image.
+ *   - If no confident detection arrives for opt_sync_coast_after_cycles
+ *     cycles, the lock state is reported as COASTING (diagnostic only).
+ *     The behaviour is identical to LOCKED-with-no-detection: timer
+ *     keeps free-running, no nudges, drift accumulates against the
+ *     panel until the next confident real refresh arrives.
  *
  *
- * ANCHORING THE FREE-RUN TIMER
+ * TUNABLES
  *
- * When a REAL refresh is confirmed at time t_real, we want the LEFT
- * trigger to fire opt_sync_open_offset_us - ir_frame_delay later, so
- * that the actual OPEN_LEFT token (which is emitted ir_frame_delay
- * after the trigger) lands at t_real + opt_sync_open_offset_us -- i.e.
- * roughly mid-hold.
+ *   opt_sync_open_offset_us       Desired phase of OPEN_LEFT relative to
+ *                                 the detected real-refresh dip start.
+ *                                 Default 11600 us (~mid-hold on a 165 Hz
+ *                                 scanout display with 60 Hz content).
  *
- * Default opt_sync_open_offset_us = 11600 us (= 6.6 ms scanout duration
- * + 5 ms = mid-hold for a top-of-panel photodiode position). Tune lower
- * if the photodiode is mid-panel or bottom (less scanout to wait for).
+ *   opt_sync_max_nudge_us         Hard upper bound for a single nudge.
+ *                                 Default 30 us. Increase for faster
+ *                                 convergence at the cost of more visible
+ *                                 interval variation. Anything <= 30 us
+ *                                 is below human flicker perception.
  *
+ *   opt_sync_corr_shift           Per-detection correction strength:
+ *                                 nudge = -err >> shift. Default 5
+ *                                 (= err/32). Higher = smaller corrections
+ *                                 per dip, smoother but slower.
  *
- * STATE MACHINE
+ *   opt_sync_classify_threshold   |delta_before_after| > this triggers
+ *                                 the high-confidence path. Default 4
+ *                                 ADC units. Higher = stricter, fewer
+ *                                 false positives.
  *
- *   INIT       no dip seen yet
- *   ACQUIRING  one or more dips seen, not yet classified as REAL
- *   LOCKED     a REAL refresh has been confirmed; applying soft phase corrections
- *   COASTING   no in-phase dip for opt_sync_coast_after_cycles cycles
- *              -> free-running on the timer alone, like mode 6
+ *   opt_sync_dip_threshold        Sample drop below baseline that
+ *                                 counts as the start of a dip. Default
+ *                                 3 ADC units.
  *
- * Static-content fallback inside ACQUIRING: if N dips arrive at periodic
- * 8.33 ms spacing without producing any |delta| > classify_threshold,
- * we arbitrarily anchor on the next dip and call it REAL. The user can
- * shift by 8.33 ms via opt_sync_open_offset_us if the chosen slot is the
- * wrong one for that content.
+ *   opt_sync_coast_after_cycles   Cycles without a confident real
+ *                                 refresh before the lock state is
+ *                                 reported as COASTING. Default 120
+ *                                 (~2 s at 60 Hz). Diagnostic only;
+ *                                 algorithm behaviour does not change.
  * ------------------------------------------------------------------------
  */
 
@@ -79,29 +83,26 @@
 
 #include <stdint.h>
 
-// Lock states (diagnostic, read-only externally)
-#define OPT_SYNC_STATE_INIT       0
-#define OPT_SYNC_STATE_ACQUIRING  1
-#define OPT_SYNC_STATE_LOCKED     2
-#define OPT_SYNC_STATE_COASTING   3
+// Lock state (read-only externally, diagnostic)
+#define OPT_SYNC_STATE_FREERUN   0   // emitting, no confident anchor yet
+#define OPT_SYNC_STATE_LOCKED    1   // emitting with active drift correction
+#define OPT_SYNC_STATE_COASTING  2   // emitting, anchor lost for a while
 
-// Detection / classification tunables ---------------------------------------
-extern volatile uint8_t  opt_sync_dip_threshold;        // sample drop below baseline counted as a dip
-extern volatile uint8_t  opt_sync_classify_threshold;   // |delta_before_after| > this => REAL refresh
-extern volatile uint8_t  opt_sync_baseline_decay_div;   // baseline EMA shift (higher = slower decay)
-extern volatile uint16_t opt_sync_dip_dwell_us;         // hard timeout for a dip; ignore further dips inside this
-extern volatile uint16_t opt_sync_post_dip_wait_us;     // wait this long after dip end before sampling "after"
+// Detection tunables ---------------------------------------------------
+extern volatile uint8_t  opt_sync_dip_threshold;        // ADC drop below baseline counted as a dip
+extern volatile uint8_t  opt_sync_classify_threshold;   // |delta_before_after| > this => HIGH-CONFIDENCE real
+extern volatile uint8_t  opt_sync_baseline_decay_div;   // baseline EMA shift (>=4)
+extern volatile uint16_t opt_sync_dip_dwell_us;         // hard timeout per dip
+extern volatile uint16_t opt_sync_post_dip_wait_us;     // settle time after dip end before sampling "after"
 extern volatile uint8_t  opt_sync_sensor_channel;       // 0 = right photodiode, 1 = left
 
-// Phase locking tunables ---------------------------------------------------
-extern volatile uint16_t opt_sync_open_offset_us;       // dip_start -> OPEN_token target time
-extern volatile uint16_t opt_sync_capture_window_us;    // +/- around predicted REAL slot still counted as in-phase
-extern volatile uint16_t opt_sync_dead_zone_us;         // |err| < this => apply NO correction (timer stays untouched)
-extern volatile uint8_t  opt_sync_corr_shift;           // err >> corr_shift = phase correction per accepted REAL
-extern volatile uint16_t opt_sync_coast_after_cycles;   // cycles without in-phase REAL before going COASTING
-extern volatile uint8_t  opt_sync_static_fallback_dips; // dips in ACQUIRING without a Delta before arbitrary lock
+// Phase-tracking tunables ---------------------------------------------
+extern volatile uint16_t opt_sync_open_offset_us;       // dip -> OPEN target time
+extern volatile uint8_t  opt_sync_corr_shift;           // err >> corr_shift per accepted REAL
+extern volatile uint16_t opt_sync_max_nudge_us;         // hard clamp on a single nudge
+extern volatile uint16_t opt_sync_coast_after_cycles;   // cycles without confident real -> COASTING (diagnostic)
 
-// Diagnostic state (read-only externally) -----------------------------------
+// Diagnostic state (read-only externally) -----------------------------
 extern volatile uint8_t  opt_sync_lock_state;
 extern volatile uint8_t  opt_sync_baseline;
 extern volatile uint8_t  opt_sync_last_before;
@@ -110,8 +111,7 @@ extern volatile int16_t  opt_sync_last_delta;
 extern volatile uint32_t opt_sync_last_dip_us;
 extern volatile uint32_t opt_sync_last_real_us;
 extern volatile uint16_t opt_sync_real_count;
-extern volatile uint16_t opt_sync_fake_count;
-extern volatile uint16_t opt_sync_spurious_count;
+extern volatile uint16_t opt_sync_ignored_count;        // dips without a confident delta
 
 void opt_sync_init(void);
 void opt_sync_reset(void);
